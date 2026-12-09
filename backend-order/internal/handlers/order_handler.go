@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -9,7 +10,43 @@ import (
 	"backend-order/pkg/database"
 
 	"github.com/gin-gonic/gin"
+	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
+
+type validationError struct {
+	msg string
+}
+
+func (e *validationError) Error() string {
+	return e.msg
+}
+
+// RestoreOrderStockTx mengembalikan stok menu untuk seluruh item pada pesanan yang dibatalkan/expired
+func RestoreOrderStockTx(tx *gorm.DB, orderID uint) error {
+	var items []models.OrderItem
+	if err := tx.Where("order_id = ?", orderID).Find(&items).Error; err != nil {
+		return err
+	}
+
+	for _, item := range items {
+		var menu models.Menu
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&menu, item.MenuID).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				continue
+			}
+			return err
+		}
+		menu.Stok += item.Qty
+		if menu.Stok > 0 {
+			menu.IsSoldOut = false
+		}
+		if err := tx.Save(&menu).Error; err != nil {
+			return err
+		}
+	}
+	return nil
+}
 
 // Struktur data JSON yang akan diterima dari React saat Checkout
 type OrderRequestPayload struct {
@@ -31,13 +68,18 @@ type OrderRequestPayload struct {
 	} `json:"items"`
 }
 
-// CreateOrder berfungsi menerima pesanan dari HP Pelanggan
+// CreateOrder berfungsi menerima pesanan dari HP Pelanggan, menghitung ulang harga & diskon di backend,
+// memvalidasi stok secara transaksional, dan otomatis mengurangi stok menu.
 func CreateOrder(c *gin.Context) {
 	var payload OrderRequestPayload
 
-	// 1. Tangkap JSON dari Frontend
 	if err := c.ShouldBindJSON(&payload); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Data pesanan tidak lengkap atau salah format"})
+		return
+	}
+
+	if len(payload.Items) == 0 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Keranjang pesanan masih kosong"})
 		return
 	}
 
@@ -46,46 +88,113 @@ func CreateOrder(c *gin.Context) {
 		namaPelanggan = "Tamu Meja"
 	}
 
-	statusBayar := "Lunas"
+	statusBayar := "Menunggu Verifikasi"
 	if strings.Contains(strings.ToLower(payload.MetodeBayar), "tunai") || strings.Contains(strings.ToLower(payload.MetodeBayar), "cash") {
 		statusBayar = "Menunggu Bayar"
 	}
 
-	// 2. Siapkan data Order Utama
-	newOrder := models.Order{
-		NomorAntrean:  payload.NomorAntrean,
-		NamaPelanggan: namaPelanggan,
-		Meja:          payload.Meja,
-		JumlahTamu:    payload.JumlahTamu,
-		CatatanMeja:   payload.CatatanMeja,
-		MetodeBayar:   payload.MetodeBayar,
-		TotalHarga:    payload.TotalHarga,
-		KodeVoucher:   payload.KodeVoucher,
-		Diskon:        payload.Diskon,
-		StatusBayar:   statusBayar,
-		Status:        "Menunggu", // Status awal saat baru masuk
-	}
+	var newOrder models.Order
 
-	// 3. Masukkan item makanan ke dalam Order Utama
-	for _, item := range payload.Items {
-		orderItem := models.OrderItem{
-			MenuID:      item.MenuID,
-			Qty:         item.Qty,
-			HargaSatuan: item.HargaSatuan,
-			LevelPedas:  item.LevelPedas,
-			Catatan:     item.Catatan,
+	err := database.DB.Transaction(func(tx *gorm.DB) error {
+		subtotal := 0
+		orderItems := make([]models.OrderItem, 0, len(payload.Items))
+
+		for _, item := range payload.Items {
+			if item.Qty <= 0 {
+				return &validationError{msg: "Jumlah item pesanan harus lebih dari 0"}
+			}
+
+			var menu models.Menu
+			if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&menu, item.MenuID).Error; err != nil {
+				if errors.Is(err, gorm.ErrRecordNotFound) {
+					return &validationError{msg: fmt.Sprintf("Menu #%d tidak ditemukan di katalog", item.MenuID)}
+				}
+				return err
+			}
+
+			if menu.IsSoldOut || menu.Stok <= 0 {
+				return &validationError{msg: fmt.Sprintf("Maaf, stok %s sedang habis (Sold Out)", menu.Nama)}
+			}
+
+			if menu.Stok < item.Qty {
+				return &validationError{msg: fmt.Sprintf("Stok %s tidak mencukupi (tersisa %d porsi)", menu.Nama, menu.Stok)}
+			}
+
+			// Kurangi stok secara atomik dan tandai Sold Out otomatis bila habis
+			menu.Stok -= item.Qty
+			if menu.Stok <= 0 {
+				menu.Stok = 0
+				menu.IsSoldOut = true
+			}
+			if err := tx.Save(&menu).Error; err != nil {
+				return err
+			}
+
+			// Gunakan harga resmi dari database (anti-manipulasi harga dari client)
+			subtotal += menu.Harga * item.Qty
+			orderItems = append(orderItems, models.OrderItem{
+				MenuID:      menu.ID,
+				Qty:         item.Qty,
+				HargaSatuan: menu.Harga,
+				LevelPedas:  item.LevelPedas,
+				Catatan:     item.Catatan,
+			})
 		}
-		newOrder.Items = append(newOrder.Items, orderItem)
-	}
 
-	// 4. Simpan ke Database (GORM otomatis menyimpan Order beserta Items-nya)
-	if err := database.DB.Create(&newOrder).Error; err != nil {
+		// Validasi ulang kode voucher dan nominal diskon di backend
+		appliedKode := ""
+		diskon := 0
+		if strings.TrimSpace(payload.KodeVoucher) != "" {
+			voucher, calcDiscount, err := CalculateVoucherDiscount(tx, payload.KodeVoucher, subtotal)
+			if err != nil {
+				return &validationError{msg: "Voucher tidak berlaku: " + err.Error()}
+			}
+			appliedKode = voucher.Kode
+			diskon = calcDiscount
+		}
+
+		// Hitung ulang total akhir di server (PB1 10% + Biaya Layanan Rp 1.000)
+		discountedSubtotal := subtotal - diskon
+		if discountedSubtotal < 0 {
+			discountedSubtotal = 0
+		}
+		tax := (discountedSubtotal*10 + 50) / 100
+		const serviceFee = 1000
+		totalHarga := discountedSubtotal + tax + serviceFee
+
+		newOrder = models.Order{
+			NomorAntrean:  payload.NomorAntrean,
+			NamaPelanggan: namaPelanggan,
+			Meja:          payload.Meja,
+			JumlahTamu:    payload.JumlahTamu,
+			CatatanMeja:   payload.CatatanMeja,
+			MetodeBayar:   payload.MetodeBayar,
+			TotalHarga:    totalHarga,
+			KodeVoucher:   appliedKode,
+			Diskon:        diskon,
+			StatusBayar:   statusBayar,
+			Status:        "Menunggu",
+			Items:         orderItems,
+		}
+
+		if err := tx.Create(&newOrder).Error; err != nil {
+			return err
+		}
+
+		return tx.Preload("Items.Menu").First(&newOrder, newOrder.ID).Error
+	})
+
+	if err != nil {
+		var vErr *validationError
+		if errors.As(err, &vErr) {
+			c.JSON(http.StatusBadRequest, gin.H{"error": vErr.Error()})
+			return
+		}
 		fmt.Println("Error simpan pesanan:", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Gagal menyimpan pesanan ke dapur"})
 		return
 	}
 
-	// 5. Beri balasan ke Frontend
 	c.JSON(http.StatusCreated, gin.H{
 		"message":  "Pesanan berhasil masuk ke dapur!",
 		"order_id": newOrder.ID,
@@ -110,8 +219,6 @@ func GetOrderByID(c *gin.Context) {
 func GetActiveOrders(c *gin.Context) {
 	var orders []models.Order
 
-	// Dapur (KDS) HANYA mengambil tiket yang harus dimasak: "Menunggu", "Dimasak", "Siap"
-	// Tiket "Selesai" dan "Dibatalkan" OTOMATIS HILANG dari monitor dapur!
 	err := database.DB.
 		Preload("Items").
 		Preload("Items.Menu").
@@ -129,7 +236,7 @@ func GetActiveOrders(c *gin.Context) {
 
 // UpdateOrderStatus berfungsi untuk koki menekan tombol "Mulai Masak" atau "Siap Saji"
 func UpdateOrderStatus(c *gin.Context) {
-	orderID := c.Param("id") // Menangkap ID pesanan dari URL (contoh: /orders/1/status)
+	orderID := c.Param("id")
 
 	var input struct {
 		Status string `json:"status"`
@@ -146,15 +253,13 @@ func UpdateOrderStatus(c *gin.Context) {
 		return
 	}
 
-	// Cegah koki memasak jika pesanan belum dibayar di kasir
-	if (input.Status == "Dimasak" || input.Status == "Siap") && order.StatusBayar == "Menunggu Bayar" {
+	if (input.Status == "Dimasak" || input.Status == "Siap") && order.StatusBayar != "Lunas" {
 		c.JSON(http.StatusBadRequest, gin.H{
-			"error": "Pesanan belum dibayar di kasir! Kasir harus memvalidasi pembayaran terlebih dahulu sebelum koki memasak.",
+			"error": "Pembayaran belum diverifikasi lunas oleh kasir! Dapur tidak dapat memproses sebelum status Lunas.",
 		})
 		return
 	}
 
-	// Update statusnya
 	order.Status = input.Status
 	database.DB.Save(&order)
 
@@ -183,22 +288,52 @@ func ToggleOrderItemDone(c *gin.Context) {
 	})
 }
 
-// CancelOrder membatalkan pesanan (oleh kasir atau sistem auto-expire)
+// CancelOrder membatalkan pesanan (oleh kasir) dan mengembalikan stok menu otomatis
 func CancelOrder(c *gin.Context) {
 	orderID := c.Param("id")
-
 	var order models.Order
-	if err := database.DB.First(&order, orderID).Error; err != nil {
-		c.JSON(http.StatusNotFound, gin.H{"error": "Pesanan tidak ditemukan"})
+
+	err := database.DB.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&order, orderID).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return &validationError{msg: "NOT_FOUND"}
+			}
+			return err
+		}
+
+		if order.Status == "Dibatalkan" {
+			return nil
+		}
+
+		if order.Status == "Selesai" {
+			return &validationError{msg: "Pesanan yang sudah selesai tidak dapat dibatalkan"}
+		}
+
+		if err := RestoreOrderStockTx(tx, order.ID); err != nil {
+			return err
+		}
+
+		order.Status = "Dibatalkan"
+		order.StatusBayar = "Dibatalkan"
+		return tx.Save(&order).Error
+	})
+
+	if err != nil {
+		var vErr *validationError
+		if errors.As(err, &vErr) {
+			if vErr.msg == "NOT_FOUND" {
+				c.JSON(http.StatusNotFound, gin.H{"error": "Pesanan tidak ditemukan"})
+				return
+			}
+			c.JSON(http.StatusBadRequest, gin.H{"error": vErr.Error()})
+			return
+		}
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Gagal membatalkan pesanan"})
 		return
 	}
 
-	order.Status = "Dibatalkan"
-	order.StatusBayar = "Dibatalkan"
-	database.DB.Save(&order)
-
 	c.JSON(http.StatusOK, gin.H{
-		"message": "Pesanan berhasil dibatalkan",
+		"message": "Pesanan berhasil dibatalkan dan stok menu telah dikembalikan",
 		"data":    order,
 	})
 }

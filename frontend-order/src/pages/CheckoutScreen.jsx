@@ -1,14 +1,21 @@
-import { useState } from 'react';
+import { useState, useEffect, useMemo } from 'react';
 import { apiService } from '../services/api';
 import {
-    ArrowLeft, Clock, Utensils, Trash2, Plus, Minus, PlusCircle,
-    AlignLeft, CreditCard, ScanLine, Lock, ArrowRight, Store,
+    ArrowLeft, Utensils, Trash2, Plus, Minus, PlusCircle,
+    AlignLeft, CreditCard, ScanLine, ArrowRight, Store,
     CheckCircle2, Circle, AlertCircle, Loader2, ImageOff, Ticket,
-    Tag, Sparkles, Check, X, User
+    Sparkles, Check, User
 } from 'lucide-react';
 
+function generateQueueNumber() {
+    return `#B-${Math.floor(10 + Math.random() * 90)}`;
+}
+
+function generateOrderCode(realOrderId) {
+    return `GC-${realOrderId || Math.floor(1000 + Math.random() * 9000)}`;
+}
+
 export default function CheckoutScreen({ onKembali, onOrderSuccess, orderData, cart, setCart }) {
-    // State untuk metode pembayaran & catatan meja
     const [paymentMethod, setPaymentMethod] = useState('qris');
     const [namaPelanggan, setNamaPelanggan] = useState(orderData?.nama || '');
     const [catatanMeja, setCatatanMeja] = useState('');
@@ -23,51 +30,72 @@ export default function CheckoutScreen({ onKembali, onOrderSuccess, orderData, c
     const [voucherError, setVoucherError] = useState('');
     const [voucherSuccess, setVoucherSuccess] = useState('');
 
-    // Data default simulasi jika keranjang kosong saat dibuka langsung
-    const defaultDummyItems = [
-        {
-            id: 1,
-            menu_id: 1,
-            nama: "Mie Gacoan (Manis Pedas)",
-            harga: 11500,
-            qty: 1,
-            selectedLevel: 2,
-            badge: "🔥 Lvl 2",
-            note: "Banyakin pangsit tabur",
-            img: ""
-        },
-        {
-            id: 3,
-            menu_id: 3,
-            nama: "Dimsum Udang Keju",
-            harga: 11500,
-            qty: 1,
-            selectedLevel: null,
-            badge: "Isi 3 pcs",
-            note: "Saus dipisah",
-            img: ""
-        }
-    ];
+    // State Menu dari Database untuk Rekomendasi Upselling Dinamis
+    const [catalogMenus, setCatalogMenus] = useState([]);
+    const [isLoadingAddons, setIsLoadingAddons] = useState(true);
 
-    // Gunakan data keranjang aktual dari MenuScreen jika ada
+    useEffect(() => {
+        let active = true;
+        apiService.getMenus()
+            .then((res) => {
+                if (active) setCatalogMenus(res.data || []);
+            })
+            .catch((err) => console.error('Gagal memuat rekomendasi menu pendamping:', err))
+            .finally(() => {
+                if (active) setIsLoadingAddons(false);
+            });
+        return () => { active = false; };
+    }, []);
+
+    // Gunakan data keranjang aktual dari MenuScreen
     const [cartItems, setCartItems] = useState(() => {
         if (cart && cart.length > 0) {
             return cart.map((item) => ({
                 id: item.cartId || item.id,
-                menu_id: item.id,
+                menu_id: item.menu_id || item.id,
                 nama: item.nama,
                 harga: item.harga,
                 qty: item.qty,
                 selectedLevel: item.selectedLevel,
                 badge: item.selectedLevel ? `🔥 Lvl ${item.selectedLevel}` : 'Standar',
                 note: item.note || (item.selectedLevel ? `Level pedas ${item.selectedLevel}` : 'Standar dapur'),
-                img: item.gambar || item.img
+                img: item.gambar || item.img || ''
             }));
         }
-        return defaultDummyItems;
+        return [];
     });
 
-    // Fungsi ubah jumlah (sinkron dengan cart induk)
+    // Rekomendasi menu pendamping dinamis dari DB (stok > 0, tidak sold out, utamakan non-mie / belum di keranjang)
+    const recommendedAddons = useMemo(() => {
+        const inCartIds = new Set(cartItems.map((c) => Number(c.menu_id)));
+        const available = catalogMenus.filter((m) => !m.is_sold_out && (m.stok || 0) > 0);
+
+        const priorityScore = (m) => {
+            const kat = (m.kategori || '').toLowerCase();
+            let score = 0;
+            if (!inCartIds.has(Number(m.id))) score += 10;
+            if (kat.includes('dimsum') || kat.includes('minum') || kat.includes('side') || kat.includes('lain')) {
+                score += 5;
+            }
+            return score;
+        };
+
+        return [...available]
+            .sort((a, b) => priorityScore(b) - priorityScore(a))
+            .slice(0, 4);
+    }, [catalogMenus, cartItems]);
+
+    const syncParentCart = (nextItems) => {
+        if (setCart) {
+            setCart(nextItems.map((it) => ({
+                ...it,
+                id: it.menu_id,
+                cartId: it.id,
+                gambar: it.img,
+            })));
+        }
+    };
+
     const updateQty = (id, delta) => {
         setCartItems(prev => {
             const updated = prev.map(item => {
@@ -77,60 +105,78 @@ export default function CheckoutScreen({ onKembali, onOrderSuccess, orderData, c
                 }
                 return item;
             }).filter(Boolean);
-
-            if (setCart && cart && cart.length > 0) {
-                const parentUpdated = cart.map(item => {
-                    if ((item.cartId || item.id) === id) {
-                        const newQty = item.qty + delta;
-                        return newQty > 0 ? { ...item, qty: newQty } : null;
-                    }
-                    return item;
-                }).filter(Boolean);
-                setCart(parentUpdated);
-            }
-
+            syncParentCart(updated);
             return updated;
         });
     };
 
     const deleteItem = (id) => {
-        setCartItems(prev => prev.filter(item => item.id !== id));
-        if (setCart && cart && cart.length > 0) {
-            setCart(cart.filter(c => (c.cartId || c.id) !== id));
-        }
+        setCartItems(prev => {
+            const updated = prev.filter(item => item.id !== id);
+            syncParentCart(updated);
+            return updated;
+        });
     };
 
-    // Fungsi Rekomendasi Topping (Upselling)
-    const handleAddQuickAddon = (name, price) => {
-        const addonItem = {
-            id: `addon-${Date.now()}`,
-            menu_id: 3,
-            nama: name,
-            harga: price,
-            qty: 1,
-            selectedLevel: null,
-            badge: "Ekstra Topping",
-            note: "Tambahan Rekomendasi",
-            img: ""
-        };
-
-        setCartItems(prev => [...prev, addonItem]);
-        if (setCart) {
-            setCart(prev => [...(prev || []), {
-                ...addonItem,
-                cartId: addonItem.id
-            }]);
-        }
+    // Tambah menu pendamping langsung dari katalog database
+    const handleAddAddonMenu = (menu) => {
+        setCartItems(prev => {
+            const existing = prev.find((it) => Number(it.menu_id) === Number(menu.id) && !it.selectedLevel);
+            let updated;
+            if (existing) {
+                updated = prev.map((it) =>
+                    it.id === existing.id ? { ...it, qty: it.qty + 1 } : it
+                );
+            } else {
+                const addonItem = {
+                    id: `addon-${menu.id}-${Date.now()}`,
+                    menu_id: menu.id,
+                    nama: menu.nama,
+                    harga: menu.harga,
+                    qty: 1,
+                    selectedLevel: null,
+                    badge: menu.kategori || 'Menu Pendamping',
+                    note: 'Tambahan Menu Pendamping',
+                    img: menu.gambar || ''
+                };
+                updated = [...prev, addonItem];
+            }
+            syncParentCart(updated);
+            return updated;
+        });
     };
 
     // Perhitungan Harga
     const subtotal = cartItems.reduce((sum, item) => sum + (item.harga * item.qty), 0);
     const discountedSubtotal = Math.max(0, subtotal - discountAmount);
     const tax = Math.round(discountedSubtotal * 0.10); // Pajak PB1 10%
-    const serviceFee = 1000; // Biaya layanan & kemasan
+    const serviceFee = cartItems.length > 0 ? 1000 : 0; // Biaya layanan & kemasan
     const total = discountedSubtotal + tax + serviceFee;
 
-    // --- TERAPKAN KODE VOUCHER / KUPON ---
+    const appliedVoucherCode = appliedVoucher?.kode || '';
+
+    // Sinkronkan diskon voucher otomatis jika subtotal berubah setelah voucher dipakai
+    useEffect(() => {
+        if (!appliedVoucherCode) return;
+        let active = true;
+        apiService.applyVoucher({ kode: appliedVoucherCode, subtotal })
+            .then((res) => {
+                if (!active) return;
+                setDiscountAmount(res.diskon || 0);
+                setVoucherError('');
+                setVoucherSuccess(`Kupon "${res.voucher?.kode}" aktif! Potongan Rp ${(res.diskon || 0).toLocaleString('id-ID')}`);
+            })
+            .catch((err) => {
+                if (!active) return;
+                setAppliedVoucher(null);
+                setDiscountAmount(0);
+                setVoucherSuccess('');
+                setVoucherError(err.message || 'Syarat kupon tidak lagi terpenuhi');
+            });
+        return () => { active = false; };
+    }, [subtotal, appliedVoucherCode]);
+
+    // Terapkan kode voucher
     const handleApplyVoucher = async () => {
         if (!voucherInput.trim()) return;
         setIsApplyingVoucher(true);
@@ -161,7 +207,7 @@ export default function CheckoutScreen({ onKembali, onOrderSuccess, orderData, c
         setVoucherError('');
     };
 
-    // --- PENGIRIMAN PESANAN KE BACKEND GOLANG (POST /orders) ---
+    // Pengiriman pesanan ke backend Golang (harga & stok divalidasi ulang di server)
     const handlePesanSekarang = async () => {
         if (cartItems.length === 0) {
             alert("Keranjang pesanan masih kosong!");
@@ -172,7 +218,7 @@ export default function CheckoutScreen({ onKembali, onOrderSuccess, orderData, c
         setSubmitError(null);
 
         const guestCount = parseInt(orderData?.tamu, 10) || 2;
-        const nomorAntrean = `#B-${Math.floor(10 + Math.random() * 90)}`;
+        const nomorAntrean = generateQueueNumber();
 
         const payload = {
             nomor_antrean: nomorAntrean,
@@ -185,7 +231,7 @@ export default function CheckoutScreen({ onKembali, onOrderSuccess, orderData, c
             kode_voucher: appliedVoucher ? appliedVoucher.kode : '',
             diskon: discountAmount,
             items: cartItems.map((item) => ({
-                menu_id: Number(item.menu_id || item.id || 1),
+                menu_id: Number(item.menu_id || item.id),
                 qty: Number(item.qty),
                 harga_satuan: Number(item.harga),
                 level_pedas: item.selectedLevel ? Number(item.selectedLevel) : 0,
@@ -201,19 +247,20 @@ export default function CheckoutScreen({ onKembali, onOrderSuccess, orderData, c
             const orderSummary = {
                 backendOrderId: realOrderId,
                 orderId: createdOrder.nomor_antrean || nomorAntrean,
-                orderCode: `GC-${realOrderId || Math.floor(1000 + Math.random() * 9000)}`,
-                namaPelanggan: namaPelanggan.trim() || 'Tamu',
+                orderCode: generateOrderCode(realOrderId),
+                namaPelanggan: createdOrder.nama_pelanggan || namaPelanggan.trim() || 'Tamu',
                 subtotal,
                 tax,
                 serviceFee,
-                total,
+                total: createdOrder.total_harga || Math.round(total),
                 paymentMethod,
                 items: cartItems,
                 meja: orderData?.meja || 'Meja 18',
                 tamu: orderData?.tamu || `${guestCount} Org`,
                 catatanMeja: catatanMeja.trim(),
-                kodeVoucher: appliedVoucher ? appliedVoucher.kode : '',
-                diskon: discountAmount,
+                kodeVoucher: createdOrder.kode_voucher || (appliedVoucher ? appliedVoucher.kode : ''),
+                diskon: createdOrder.diskon ?? discountAmount,
+                statusBayar: createdOrder.status_bayar || (paymentMethod === 'qris' ? 'Menunggu Verifikasi' : 'Menunggu Bayar'),
                 status: createdOrder.status || 'Menunggu',
                 createdAt: createdOrder.created_at || new Date().toISOString()
             };
@@ -231,14 +278,14 @@ export default function CheckoutScreen({ onKembali, onOrderSuccess, orderData, c
 
     return (
         <div className="min-h-screen bg-slate-50 flex justify-center">
-            <div className="w-full max-w-md bg-slate-50 relative pb-32 shadow-sm">
+            <div className="w-full max-w-md bg-slate-50 relative pb-28 shadow-sm font-sans min-h-screen">
 
-                {/* --- HEADER --- */}
-                <div className="bg-white px-4 pt-4 pb-4 shadow-sm sticky top-0 z-10">
+                {/* Header */}
+                <div className="bg-white px-4 py-4 flex items-center justify-between sticky top-0 z-10 border-b border-slate-100 shadow-sm">
                     <div className="flex items-center gap-3">
                         <button
                             onClick={onKembali}
-                            className="w-9 h-9 rounded-full bg-slate-100 flex items-center justify-center text-slate-700 hover:bg-slate-200 transition cursor-pointer"
+                            className="p-2 bg-slate-100 hover:bg-slate-200 rounded-full text-slate-700 cursor-pointer transition active:scale-95"
                         >
                             <ArrowLeft size={18} />
                         </button>
@@ -268,7 +315,6 @@ export default function CheckoutScreen({ onKembali, onOrderSuccess, orderData, c
                             </span>
                         </div>
 
-                        {/* Input / Konfirmasi Nama Pemesan */}
                         <div className="pt-2.5 border-t border-slate-100">
                             <label className="text-[11px] font-bold text-slate-700 flex items-center gap-1.5 mb-1.5">
                                 <User size={13} className="text-red-600" />
@@ -293,76 +339,89 @@ export default function CheckoutScreen({ onKembali, onOrderSuccess, orderData, c
                             <span className="text-xs text-slate-400 font-bold">{cartItems.length} Jenis Item</span>
                         </div>
 
-                        <div className="space-y-3 divide-y divide-slate-100">
-                            {cartItems.map((item) => (
-                                <div key={item.id} className="pt-3 first:pt-0 flex gap-3">
-                                    <div className="w-12 h-12 rounded-xl bg-slate-100 overflow-hidden flex-shrink-0 flex items-center justify-center border border-slate-200">
-                                        {item.img ? (
-                                            <img src={item.img} alt={item.nama} className="w-full h-full object-cover" />
-                                        ) : (
-                                            <ImageOff size={16} className="text-slate-400" />
-                                        )}
-                                    </div>
-                                    <div className="flex-1 min-w-0">
-                                        <div className="flex justify-between items-start">
-                                            <h4 className="font-bold text-xs text-slate-800 truncate">{item.nama}</h4>
-                                            <button
-                                                onClick={() => deleteItem(item.id)}
-                                                className="text-slate-300 hover:text-red-600 p-0.5 cursor-pointer"
-                                            >
-                                                <Trash2 size={13} />
-                                            </button>
+                        {cartItems.length === 0 ? (
+                            <div className="py-6 text-center space-y-2">
+                                <p className="text-xs font-bold text-slate-500">Keranjang pesanan Anda masih kosong.</p>
+                                <button
+                                    type="button"
+                                    onClick={onKembali}
+                                    className="px-4 py-2 bg-[#b81d24] text-white rounded-xl text-xs font-bold cursor-pointer hover:bg-red-800 transition"
+                                >
+                                    Pilih Menu Sekarang
+                                </button>
+                            </div>
+                        ) : (
+                            <div className="space-y-3 divide-y divide-slate-100">
+                                {cartItems.map((item) => (
+                                    <div key={item.id} className="pt-3 first:pt-0 flex gap-3">
+                                        <div className="w-12 h-12 rounded-xl bg-slate-100 overflow-hidden flex-shrink-0 flex items-center justify-center border border-slate-200">
+                                            {item.img ? (
+                                                <img src={item.img} alt={item.nama} className="w-full h-full object-cover" />
+                                            ) : (
+                                                <ImageOff size={16} className="text-slate-400" />
+                                            )}
                                         </div>
-                                        <p className="text-[10px] text-slate-400 mt-0.5">
-                                            {item.badge} {item.note && `• "${item.note}"`}
-                                        </p>
-                                        <div className="flex justify-between items-center mt-2">
-                                            <span className="font-extrabold text-[#b81d24] text-sm">
-                                                Rp {(item.harga * item.qty).toLocaleString('id-ID')}
-                                            </span>
+                                        <div className="flex-1 min-w-0">
+                                            <div className="flex justify-between items-start">
+                                                <h4 className="font-bold text-xs text-slate-800 truncate">{item.nama}</h4>
+                                                <button
+                                                    onClick={() => deleteItem(item.id)}
+                                                    className="text-slate-300 hover:text-red-500 transition cursor-pointer p-0.5"
+                                                >
+                                                    <Trash2 size={14} />
+                                                </button>
+                                            </div>
+                                            <p className="text-[10px] text-slate-400 mt-0.5">
+                                                {item.badge} {item.note && `• "${item.note}"`}
+                                            </p>
+                                            <div className="flex justify-between items-center mt-2">
+                                                <span className="font-extrabold text-[#b81d24] text-sm">
+                                                    Rp {(item.harga * item.qty).toLocaleString('id-ID')}
+                                                </span>
 
-                                            {/* Qty Control */}
-                                            <div className="flex items-center bg-slate-50 rounded-full border border-slate-200">
-                                                <button onClick={() => updateQty(item.id, -1)} className="p-1 text-slate-500 hover:bg-slate-200 rounded-full cursor-pointer"><Minus size={12} /></button>
-                                                <span className="w-6 text-center text-xs font-bold text-slate-800">{item.qty}</span>
-                                                <button onClick={() => updateQty(item.id, 1)} className="p-1 bg-[#b81d24] text-white rounded-full shadow-sm cursor-pointer"><Plus size={12} /></button>
+                                                <div className="flex items-center bg-slate-50 rounded-full border border-slate-200">
+                                                    <button onClick={() => updateQty(item.id, -1)} className="p-1 text-slate-500 hover:bg-slate-200 rounded-full cursor-pointer"><Minus size={12} /></button>
+                                                    <span className="w-6 text-center text-xs font-bold text-slate-800">{item.qty}</span>
+                                                    <button onClick={() => updateQty(item.id, 1)} className="p-1 bg-[#b81d24] text-white rounded-full shadow-sm cursor-pointer"><Plus size={12} /></button>
+                                                </div>
                                             </div>
                                         </div>
                                     </div>
-                                </div>
-                            ))}
-                        </div>
-
-                        {/* --- REKOMENDASI TAMBAHAN / UPSELLING --- */}
-                        <div className="pt-3 border-t border-dashed border-slate-200">
-                            <p className="text-[10px] font-black text-slate-500 uppercase flex items-center gap-1 mb-2">
-                                <Sparkles size={12} className="text-[#b81d24]" /> Mau Tambah Menu Pendamping?
-                            </p>
-                            <div className="grid grid-cols-2 gap-2">
-                                <button
-                                    type="button"
-                                    onClick={() => handleAddQuickAddon("Pangsit Goreng Ekstra", 4000)}
-                                    className="p-2 bg-slate-50 hover:bg-red-50 border border-slate-200 rounded-xl text-left transition cursor-pointer flex justify-between items-center"
-                                >
-                                    <div>
-                                        <p className="text-[10px] font-bold text-slate-800">Pangsit Goreng</p>
-                                        <p className="text-[9px] text-red-600 font-extrabold">+Rp 4.000</p>
-                                    </div>
-                                    <Plus size={14} className="text-[#b81d24]" />
-                                </button>
-                                <button
-                                    type="button"
-                                    onClick={() => handleAddQuickAddon("Es Teh Manis Segar", 5000)}
-                                    className="p-2 bg-slate-50 hover:bg-red-50 border border-slate-200 rounded-xl text-left transition cursor-pointer flex justify-between items-center"
-                                >
-                                    <div>
-                                        <p className="text-[10px] font-bold text-slate-800">Es Teh Manis</p>
-                                        <p className="text-[9px] text-red-600 font-extrabold">+Rp 5.000</p>
-                                    </div>
-                                    <Plus size={14} className="text-[#b81d24]" />
-                                </button>
+                                ))}
                             </div>
-                        </div>
+                        )}
+
+                        {/* Rekomendasi Menu Pendamping Dinamis dari Database */}
+                        {(isLoadingAddons || recommendedAddons.length > 0) && (
+                            <div className="pt-3 border-t border-dashed border-slate-200">
+                                <p className="text-[10px] font-black text-slate-500 uppercase flex items-center gap-1 mb-2">
+                                    <Sparkles size={12} className="text-[#b81d24]" /> Mau Tambah Menu Pendamping?
+                                </p>
+
+                                {isLoadingAddons ? (
+                                    <p className="text-[10px] text-slate-400">Memuat rekomendasi menu...</p>
+                                ) : (
+                                    <div className="grid grid-cols-2 gap-2">
+                                        {recommendedAddons.map((addon) => (
+                                            <button
+                                                key={addon.id}
+                                                type="button"
+                                                onClick={() => handleAddAddonMenu(addon)}
+                                                className="p-2 bg-slate-50 hover:bg-red-50 border border-slate-200 rounded-xl text-left transition cursor-pointer flex justify-between items-center gap-2"
+                                            >
+                                                <div className="min-w-0">
+                                                    <p className="text-[10px] font-bold text-slate-800 truncate">{addon.nama}</p>
+                                                    <p className="text-[9px] text-red-600 font-extrabold">
+                                                        +Rp {(addon.harga || 0).toLocaleString('id-ID')}
+                                                    </p>
+                                                </div>
+                                                <Plus size={14} className="text-[#b81d24] flex-shrink-0" />
+                                            </button>
+                                        ))}
+                                    </div>
+                                )}
+                            </div>
+                        )}
 
                         <button
                             onClick={onKembali}
@@ -458,20 +517,18 @@ export default function CheckoutScreen({ onKembali, onOrderSuccess, orderData, c
                         </div>
 
                         <div className="space-y-2">
-                            {/* Option 1: QRIS */}
                             <div
                                 onClick={() => setPaymentMethod('qris')}
-                                className={`flex items-center gap-3 p-3 rounded-xl border-2 cursor-pointer transition-all ${paymentMethod === 'qris' ? 'border-[#b81d24] bg-red-50/20' : 'border-slate-100 bg-white'
-                                    }`}
+                                className={`flex items-center gap-3 p-3 rounded-xl border-2 cursor-pointer transition-all ${paymentMethod === 'qris' ? 'border-[#b81d24] bg-red-50/20' : 'border-slate-100 bg-white'}`}
                             >
                                 <div className="bg-[#b81d24] text-white p-2.5 rounded-xl">
                                     <ScanLine size={20} />
                                 </div>
                                 <div className="flex-1">
-                                    <h3 className="text-xs font-bold text-slate-800">QRIS / Instant E-Wallet</h3>
-                                    <p className="text-[10px] text-slate-500 mt-0.5">GoPay, ShopeePay, DANA, OVO, BCA</p>
-                                    <p className="text-[9px] text-red-600 font-semibold mt-1 flex items-center gap-0.5">
-                                        ⚡ Otomatis Terverifikasi & Langsung Dimasak
+                                    <h3 className="text-xs font-bold text-slate-800">QRIS Toko (Scan & Verifikasi Kasir)</h3>
+                                    <p className="text-[10px] text-slate-500 mt-0.5">GoPay, ShopeePay, DANA, OVO, Mobile Banking</p>
+                                    <p className="text-[9px] text-amber-700 font-semibold mt-1 flex items-center gap-0.5">
+                                        📱 Scan QRIS & upload bukti bayar di layar selanjutnya
                                     </p>
                                 </div>
                                 <div className="text-[#b81d24]">
@@ -479,11 +536,9 @@ export default function CheckoutScreen({ onKembali, onOrderSuccess, orderData, c
                                 </div>
                             </div>
 
-                            {/* Option 2: Cash */}
                             <div
                                 onClick={() => setPaymentMethod('cash')}
-                                className={`flex items-center gap-3 p-3 rounded-xl border-2 cursor-pointer transition-all ${paymentMethod === 'cash' ? 'border-[#b81d24] bg-red-50/20' : 'border-slate-100 bg-white'
-                                    }`}
+                                className={`flex items-center gap-3 p-3 rounded-xl border-2 cursor-pointer transition-all ${paymentMethod === 'cash' ? 'border-[#b81d24] bg-red-50/20' : 'border-slate-100 bg-white'}`}
                             >
                                 <div className="bg-slate-100 text-slate-600 p-2.5 rounded-xl">
                                     <CreditCard size={20} />
@@ -546,7 +601,7 @@ export default function CheckoutScreen({ onKembali, onOrderSuccess, orderData, c
 
                 </div>
 
-                {/* --- FOOTER TOMBOL PESAN SEKARANG --- */}
+                {/* Footer Tombol Pesan Sekarang */}
                 <div className="fixed bottom-0 left-0 right-0 bg-white border-t border-slate-200 p-4 z-20 flex justify-center">
                     <div className="w-full max-w-md flex items-center justify-between gap-4">
                         <div>

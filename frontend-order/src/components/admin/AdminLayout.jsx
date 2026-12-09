@@ -1,18 +1,26 @@
 import { useState, useEffect } from 'react';
+import { authStorage } from '../../services/api';
 import {
     MonitorPlay, LayoutDashboard, CreditCard, Settings,
     Ticket, QrCode, BarChart3, ExternalLink, LogOut,
-    Clock, Menu, X
+    Clock, Menu, X, Users, ShieldCheck
 } from 'lucide-react';
 
 const NAV_ITEMS = [
-    { id: 'admin-dashboard', label: 'Dashboard Dapur', icon: LayoutDashboard },
-    { id: 'admin-cashier', label: 'Kasir & Pembayaran', icon: CreditCard },
-    { id: 'admin-menu-management', label: 'Manajemen Menu & Stok', icon: Settings },
-    { id: 'admin-vouchers', label: 'Kupon & Diskon', icon: Ticket },
-    { id: 'admin-table-qr', label: 'Cetak Standee QR Meja', icon: QrCode },
-    { id: 'admin-reports', label: 'Laporan & Omset', icon: BarChart3 },
+    { id: 'admin-dashboard', label: 'Dashboard Dapur', icon: LayoutDashboard, roles: ['owner', 'kasir', 'dapur'] },
+    { id: 'admin-cashier', label: 'Kasir & Pembayaran', icon: CreditCard, roles: ['owner', 'kasir'] },
+    { id: 'admin-menu-management', label: 'Manajemen Menu & Stok', icon: Settings, roles: ['owner'] },
+    { id: 'admin-vouchers', label: 'Kupon & Diskon', icon: Ticket, roles: ['owner'] },
+    { id: 'admin-table-qr', label: 'Cetak Standee QR Meja', icon: QrCode, roles: ['owner'] },
+    { id: 'admin-reports', label: 'Laporan & Omset', icon: BarChart3, roles: ['owner'] },
+    { id: 'admin-users', label: 'Kelola Staf & Akun', icon: Users, roles: ['owner'] },
 ];
+
+const ROLE_BADGE_STYLE = {
+    owner: 'bg-red-100 text-[#b81d24] border-red-200',
+    kasir: 'bg-blue-100 text-blue-700 border-blue-200',
+    dapur: 'bg-orange-100 text-orange-700 border-orange-200',
+};
 
 const BADGE_TONES = {
     emerald: 'bg-emerald-50 text-emerald-700 border-emerald-200',
@@ -68,6 +76,10 @@ export default function AdminLayout({
 
     const dotColor = STATUS_DOTS[sidebarStatusTone] || STATUS_DOTS.emerald;
     const badgeClass = BADGE_TONES[badgeTone] || BADGE_TONES.emerald;
+    const currentUser = authStorage.getUser();
+    const userRole = (currentUser?.role || 'owner').toLowerCase();
+    const visibleNavItems = NAV_ITEMS.filter((item) => item.roles.includes(userRole));
+    const roleBadgeClass = ROLE_BADGE_STYLE[userRole] || ROLE_BADGE_STYLE.owner;
 
     const sidebarContent = (
         <>
@@ -101,7 +113,7 @@ export default function AdminLayout({
                         Modul Operasional
                     </p>
 
-                    {NAV_ITEMS.map((item) => {
+                    {visibleNavItems.map((item) => {
                         const Icon = item.icon;
                         const isActive = activeScreen === item.id;
                         return (
@@ -139,8 +151,25 @@ export default function AdminLayout({
                 </div>
             </div>
 
-            {/* Footer Status & Logout */}
+            {/* Footer Status, Akun Staf & Logout */}
             <div className="p-4 border-t border-slate-100 bg-slate-50/70 space-y-3">
+                {currentUser && (
+                    <div className="bg-white border border-slate-200/80 rounded-xl p-2.5 flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-2 min-w-0">
+                            <div className="w-7 h-7 rounded-lg bg-slate-100 text-slate-600 flex items-center justify-center flex-shrink-0">
+                                <ShieldCheck size={14} />
+                            </div>
+                            <div className="min-w-0">
+                                <p className="text-[11px] font-extrabold text-slate-800 truncate">{currentUser.nama}</p>
+                                <p className="text-[10px] text-slate-400 truncate">@{currentUser.username}</p>
+                            </div>
+                        </div>
+                        <span className={`px-2 py-0.5 rounded-md border text-[9px] font-extrabold uppercase flex-shrink-0 ${roleBadgeClass}`}>
+                            {userRole}
+                        </span>
+                    </div>
+                )}
+
                 <div>
                     <div className="flex items-center gap-2">
                         <span className="relative flex h-2.5 w-2.5">

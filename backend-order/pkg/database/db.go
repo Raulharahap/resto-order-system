@@ -6,6 +6,7 @@ import (
 
 	"backend-order/internal/models"
 
+	"golang.org/x/crypto/bcrypt"
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
 )
@@ -30,14 +31,16 @@ func ConnectDB() {
 		&models.OrderItem{},
 		&models.WaiterCall{},
 		&models.Voucher{},
+		&models.OrderReview{},
+		&models.User{},
 	)
 	if err != nil {
 		log.Println("Peringatan saat AutoMigrate:", err)
 	} else {
-		fmt.Println("✅ Semua Tabel (Menu, Order, OrderItem, WaiterCall, Voucher) berhasil di-migrate!")
+		fmt.Println("✅ Semua Tabel (Menu, Order, OrderItem, WaiterCall, Voucher, OrderReview, User) berhasil di-migrate!")
 	}
 
-	// Seed Voucher Default jika belum ada
+	// Seed Voucher Default jika belum
 	var voucherCount int64
 	database.Model(&models.Voucher{}).Count(&voucherCount)
 	if voucherCount == 0 {
@@ -63,6 +66,41 @@ func ConnectDB() {
 		}
 		database.Create(&defaultVouchers)
 		fmt.Println("✅ Default Vouchers (GACOANHEMAT, DISKON5RB) berhasil di-seed!")
+	}
+
+	// Seed Akun Staf Default jika tabel users masih kosong
+	var userCount int64
+	database.Model(&models.User{}).Count(&userCount)
+	if userCount == 0 {
+		hashPin := func(pin string) string {
+			b, _ := bcrypt.GenerateFromPassword([]byte(pin), bcrypt.DefaultCost)
+			return string(b)
+		}
+		defaultUsers := []models.User{
+			{
+				Nama:     "Owner Resto",
+				Username: "owner",
+				PinHash:  hashPin("1234"),
+				Role:     "owner",
+				IsActive: true,
+			},
+			{
+				Nama:     "Kasir Depan",
+				Username: "kasir",
+				PinHash:  hashPin("1111"),
+				Role:     "kasir",
+				IsActive: true,
+			},
+			{
+				Nama:     "Kepala Koki",
+				Username: "dapur",
+				PinHash:  hashPin("2222"),
+				Role:     "dapur",
+				IsActive: true,
+			},
+		}
+		database.Create(&defaultUsers)
+		fmt.Println("✅ Default Staff (owner/1234, kasir/1111, dapur/2222) berhasil di-seed!")
 	}
 
 	DB = database

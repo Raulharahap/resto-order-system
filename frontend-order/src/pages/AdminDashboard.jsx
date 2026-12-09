@@ -149,8 +149,8 @@ export default function AdminDashboard({ onNavigate }) {
 
     const handleToggleItemDone = async (orderId, itemId, currentStatus) => {
         const targetOrder = orders.find(o => o.id === orderId);
-        if (targetOrder && targetOrder.status_bayar === 'Menunggu Bayar') {
-            alert("⚠️ Pesanan ini belum dibayar di kasir! Dapur dilarang memproses makanan sebelum pembayaran lunas.");
+        if (targetOrder && targetOrder.status_bayar && targetOrder.status_bayar !== 'Lunas') {
+            alert("⚠️ Pembayaran pesanan ini belum diverifikasi lunas oleh kasir! Dapur dilarang memproses makanan sebelum status Lunas.");
             return;
         }
 
@@ -321,7 +321,8 @@ export default function AdminDashboard({ onNavigate }) {
                         const isCooking = order.status === 'Dimasak';
                         const isReady = order.status === 'Siap';
                         const isWaiting = order.status === 'Menunggu';
-                        const isUnpaid = order.status_bayar === 'Menunggu Bayar';
+                        const isUnpaid = order.status_bayar && order.status_bayar !== 'Lunas';
+                        const isQrisVerify = order.status_bayar === 'Menunggu Verifikasi';
 
                         const timeFormatted = order.created_at
                             ? new Date(order.created_at).toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit' })
@@ -406,7 +407,7 @@ export default function AdminDashboard({ onNavigate }) {
                                                 ? 'bg-amber-100 text-amber-800 font-extrabold animate-pulse'
                                                 : 'bg-emerald-50 text-emerald-700'
                                         }`}>
-                                            {isUnpaid ? '🟡 Belum Bayar' : '🟢 Lunas'}
+                                            {isQrisVerify ? '🟡 Verifikasi QRIS' : isUnpaid ? '🟡 Belum Bayar' : '🟢 Lunas'}
                                         </span>
                                     </div>
                                 </div>
@@ -502,7 +503,7 @@ export default function AdminDashboard({ onNavigate }) {
                                             <div className="bg-amber-50 border border-amber-200 text-amber-900 rounded-xl p-2 flex items-center justify-between text-[11px] font-bold">
                                                 <div className="flex items-center gap-1.5">
                                                     <Lock size={14} className="text-amber-600 flex-shrink-0" />
-                                                    <span>Menunggu Bayar Kasir</span>
+                                                    <span>{isQrisVerify ? 'Menunggu Verifikasi QRIS' : 'Menunggu Bayar Kasir'}</span>
                                                 </div>
                                                 <span className="text-[9px] bg-amber-200/90 text-amber-900 px-1.5 py-0.5 rounded font-extrabold uppercase">
                                                     Belum Lunas

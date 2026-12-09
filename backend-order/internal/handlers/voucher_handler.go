@@ -1,14 +1,78 @@
 package handlers
 
 import (
+	"errors"
+	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
 
 	"backend-order/internal/models"
 	"backend-order/pkg/database"
 
 	"github.com/gin-gonic/gin"
+	"gorm.io/gorm"
 )
+
+// FormatRupiah memformat angka integer menjadi string ribuan Indonesia (contoh: 30000 -> "30.000")
+func FormatRupiah(val int) string {
+	negative := val < 0
+	if negative {
+		val = -val
+	}
+	s := strconv.Itoa(val)
+	n := len(s)
+	if n <= 3 {
+		if negative {
+			return "-" + s
+		}
+		return s
+	}
+
+	var parts []string
+	for n > 3 {
+		parts = append([]string{s[n-3 : n]}, parts...)
+		n -= 3
+	}
+	parts = append([]string{s[:n]}, parts...)
+	res := strings.Join(parts, ".")
+	if negative {
+		return "-" + res
+	}
+	return res
+}
+
+// CalculateVoucherDiscount memvalidasi voucher aktif dan menghitung nominal diskon secara konsisten
+func CalculateVoucherDiscount(db *gorm.DB, kode string, subtotal int) (*models.Voucher, int, error) {
+	cleanKode := strings.ToUpper(strings.TrimSpace(kode))
+	if cleanKode == "" {
+		return nil, 0, errors.New("Kode voucher tidak boleh kosong")
+	}
+
+	var voucher models.Voucher
+	if err := db.Where("UPPER(kode) = ? AND is_active = ?", cleanKode, true).First(&voucher).Error; err != nil {
+		return nil, 0, errors.New("Kode voucher tidak ditemukan atau sudah tidak aktif")
+	}
+
+	if subtotal < voucher.MinBelanja {
+		return nil, 0, fmt.Errorf("Belum memenuhi minimal belanja Rp %s", FormatRupiah(voucher.MinBelanja))
+	}
+
+	var diskon int
+	if voucher.Tipe == "percent" {
+		diskon = (subtotal * voucher.Nilai) / 100
+		if voucher.MaxPotongan > 0 && diskon > voucher.MaxPotongan {
+			diskon = voucher.MaxPotongan
+		}
+	} else {
+		diskon = voucher.Nilai
+		if diskon > subtotal {
+			diskon = subtotal
+		}
+	}
+
+	return &voucher, diskon, nil
+}
 
 // GetVouchers mengambil semua kupon promo/diskon
 func GetVouchers(c *gin.Context) {
@@ -74,38 +138,14 @@ func ApplyVoucher(c *gin.Context) {
 		return
 	}
 
-	cleanKode := strings.ToUpper(strings.TrimSpace(req.Kode))
-	if cleanKode == "" {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "Kode voucher tidak boleh kosong"})
-		return
-	}
-
-	var voucher models.Voucher
-	if err := database.DB.Where("UPPER(kode) = ? AND is_active = ?", cleanKode, true).First(&voucher).Error; err != nil {
-		c.JSON(http.StatusNotFound, gin.H{"error": "Kode voucher tidak ditemukan atau sudah tidak aktif"})
-		return
-	}
-
-	// Cek minimal belanja
-	if req.Subtotal < voucher.MinBelanja {
-		c.JSON(http.StatusBadRequest, gin.H{
-			"error": "Belum memenuhi minimal belanja Rp " + formatRupiah(voucher.MinBelanja),
-		})
-		return
-	}
-
-	// Hitung diskon
-	var diskon int
-	if voucher.Tipe == "percent" {
-		diskon = (req.Subtotal * voucher.Nilai) / 100
-		if voucher.MaxPotongan > 0 && diskon > voucher.MaxPotongan {
-			diskon = voucher.MaxPotongan
+	voucher, diskon, err := CalculateVoucherDiscount(database.DB, req.Kode, req.Subtotal)
+	if err != nil {
+		statusCode := http.StatusBadRequest
+		if strings.Contains(err.Error(), "tidak ditemukan") {
+			statusCode = http.StatusNotFound
 		}
-	} else {
-		diskon = voucher.Nilai
-		if diskon > req.Subtotal {
-			diskon = req.Subtotal
-		}
+		c.JSON(statusCode, gin.H{"error": err.Error()})
+		return
 	}
 
 	c.JSON(http.StatusOK, gin.H{
@@ -115,8 +155,3 @@ func ApplyVoucher(c *gin.Context) {
 		"voucher": voucher,
 	})
 }
-
-func formatRupiah(val int) string {
-	return strings.ReplaceAll(string(rune(val)), "", "")
-}
-

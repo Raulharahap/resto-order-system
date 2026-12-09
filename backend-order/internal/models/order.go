@@ -19,7 +19,8 @@ type Order struct {
 	Diskon       int    `gorm:"default:0" json:"diskon"`
 	UangDiterima int    `gorm:"default:0" json:"uang_diterima"`
 	Kembalian    int    `gorm:"default:0" json:"kembalian"`
-	StatusBayar  string `gorm:"type:varchar(30);default:'Lunas'" json:"status_bayar"` // "Lunas" atau "Menunggu Bayar"
+	StatusBayar  string `gorm:"type:varchar(30);default:'Lunas'" json:"status_bayar"` // "Lunas", "Menunggu Bayar", "Menunggu Verifikasi", "Dibatalkan", "Expired"
+	BuktiBayar   string `gorm:"type:varchar(255)" json:"bukti_bayar"`               // URL screenshot bukti transfer QRIS (opsional)
 
 	// Relasi: 1 Order memiliki Banyak Item
 	Items []OrderItem `gorm:"foreignKey:OrderID" json:"items"`

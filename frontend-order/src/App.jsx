@@ -1,4 +1,5 @@
 import { useState, useEffect } from 'react';
+import { authStorage } from './services/api';
 import WelcomeScreen from './pages/WelcomeScreen';
 import MenuScreen from './pages/MenuScreen';
 import CheckoutScreen from './pages/CheckoutScreen';
@@ -12,6 +13,28 @@ import AdminReports from './pages/AdminReports';
 import AdminCashier from './pages/AdminCashier';
 import AdminVouchers from './pages/AdminVouchers';
 import AdminTableQR from './pages/AdminTableQR';
+import AdminUsers from './pages/AdminUsers';
+
+const SCREEN_ROLES = {
+  'admin-dashboard': ['owner', 'kasir', 'dapur'],
+  'admin-cashier': ['owner', 'kasir'],
+  'admin-menu-management': ['owner'],
+  'admin-vouchers': ['owner'],
+  'admin-table-qr': ['owner'],
+  'admin-reports': ['owner'],
+  'admin-users': ['owner'],
+};
+
+function getDefaultScreenForRole(role) {
+  if (role === 'kasir') return 'admin-cashier';
+  return 'admin-dashboard';
+}
+
+function isScreenAllowed(screen, role) {
+  const allowed = SCREEN_ROLES[screen];
+  if (!allowed) return false;
+  return allowed.includes(role);
+}
 
 export default function App() {
   // 1. DETEKSI APAKAH URL MENGARAH KE ADMIN ATAU PELANGGAN
@@ -35,27 +58,47 @@ export default function App() {
   // ========================================================
   const [adminScreen, setAdminScreen] = useState(() => {
     if (!isAdminRoute) return 'admin-login';
-    const isLoggedIn = localStorage.getItem('resto_admin_logged_in') === 'true';
-    const savedScreen = localStorage.getItem('resto_admin_screen') || 'admin-dashboard';
-    return isLoggedIn ? savedScreen : 'admin-login';
+    const token = authStorage.getToken();
+    const user = authStorage.getUser();
+    if (!token || !user) return 'admin-login';
+
+    const savedScreen = localStorage.getItem('resto_admin_screen') || getDefaultScreenForRole(user.role);
+    return isScreenAllowed(savedScreen, user.role) ? savedScreen : getDefaultScreenForRole(user.role);
   });
+
+  // Auto-logout jika backend mengembalikan 401 Unauthorized (token expired/invalid)
+  useEffect(() => {
+    if (!isAdminRoute) return;
+    const handleExpired = () => {
+      setAdminScreen('admin-login');
+    };
+    window.addEventListener('resto-auth-expired', handleExpired);
+    return () => window.removeEventListener('resto-auth-expired', handleExpired);
+  }, [isAdminRoute]);
 
   const handleAdminNavigate = (screen) => {
     if (screen === 'admin-login') {
-      localStorage.removeItem('resto_admin_logged_in');
-      localStorage.removeItem('resto_admin_screen');
+      authStorage.clearSession();
       setAdminScreen('admin-login');
-    } else {
-      localStorage.setItem('resto_admin_logged_in', 'true');
-      localStorage.setItem('resto_admin_screen', screen);
-      setAdminScreen(screen);
+      return;
     }
+
+    const user = authStorage.getUser();
+    const role = user?.role || 'dapur';
+    const targetScreen = isScreenAllowed(screen, role) ? screen : getDefaultScreenForRole(role);
+    localStorage.setItem('resto_admin_screen', targetScreen);
+    setAdminScreen(targetScreen);
+  };
+
+  const handleLoginSuccess = (loggedInUser) => {
+    const startScreen = getDefaultScreenForRole(loggedInUser?.role);
+    localStorage.setItem('resto_admin_screen', startScreen);
+    setAdminScreen(startScreen);
   };
 
   // ========================================================
   // JALUR 2: PORTAL PELANGGAN / SCAN QR (URL: /?meja=18)
   // ========================================================
-  // Ekstraksi parameter meja dari URL
   const getInitialCustomerData = () => {
     if (typeof window === 'undefined') {
       return { meja: 'Meja 18', nama: '', tamu: null, orderId: null, screen: 'welcome' };
@@ -73,13 +116,11 @@ export default function App() {
     const savedNama = localStorage.getItem(`resto_nama_${formattedMeja}`) || '';
     const savedTamu = localStorage.getItem(`resto_tamu_${formattedMeja}`) || null;
 
-    // Cek parameter view di URL atau di localStorage
     const viewParam = searchParams.get('view');
     const savedScreen = localStorage.getItem(`resto_customer_screen_${formattedMeja}`);
 
     let initialScreen = 'welcome';
     if (savedOrderId) {
-      // Jika ada pesanan aktif dan pengguna sedang menambah menu
       if (viewParam === 'menu' || savedScreen === 'menu') {
         initialScreen = 'menu';
       } else {
@@ -99,28 +140,23 @@ export default function App() {
   };
 
   const [customerInit] = useState(getInitialCustomerData);
-
-  // State Layar Pelanggan
   const [customerScreen, setCustomerScreen] = useState(customerInit.screen);
 
-  // State Meja & Identitas Pelanggan
   const [orderData, setOrderData] = useState({
     meja: customerInit.meja,
     tamu: customerInit.tamu,
     nama: customerInit.nama,
   });
 
-  // Keranjang Belanja Pelanggan
   const [cart, setCart] = useState(() => {
     try {
       const savedCart = localStorage.getItem(`resto_cart_${customerInit.meja}`);
       return savedCart ? JSON.parse(savedCart) : [];
-    } catch (e) {
+    } catch {
       return [];
     }
   });
 
-  // State Pesanan Aktif Pelanggan
   const [latestOrder, setLatestOrder] = useState(() => {
     if (customerInit.orderId) {
       return {
@@ -133,7 +169,6 @@ export default function App() {
     return null;
   });
 
-  // Sinkronisasi Cart ke LocalStorage
   useEffect(() => {
     if (!isAdminRoute && orderData?.meja) {
       try {
@@ -144,13 +179,11 @@ export default function App() {
     }
   }, [cart, orderData.meja, isAdminRoute]);
 
-  // Fungsi Transisi Layar Pelanggan & Sinkronisasi URL agar aman dari F5 Refresh
   const navigateCustomer = (screen) => {
     setCustomerScreen(screen);
     if (orderData?.meja) {
       localStorage.setItem(`resto_customer_screen_${orderData.meja}`, screen);
     }
-    // Update URL query string tanpa reload halaman
     try {
       if (typeof window !== 'undefined') {
         const url = new URL(window.location.href);
@@ -164,7 +197,6 @@ export default function App() {
     }
   };
 
-  // Pelanggan Mulai Pesan
   const handleMulaiPesan = (selectedTamu, customerName) => {
     setOrderData((prev) => ({
       ...prev,
@@ -179,10 +211,9 @@ export default function App() {
     navigateCustomer('menu');
   };
 
-  // Pelanggan Berhasil Checkout
   const handleOrderSuccess = (orderSummary) => {
     setLatestOrder(orderSummary);
-    setCart([]); // Kosongkan keranjang setelah order dibuat
+    setCart([]);
 
     if (orderData.meja) {
       localStorage.removeItem(`resto_cart_${orderData.meja}`);
@@ -198,7 +229,6 @@ export default function App() {
     navigateCustomer('tracking');
   };
 
-  // Reset Sesi Pesanan (Selesai Makan / Kunjungan Baru)
   const handleResetOrder = () => {
     if (orderData.meja) {
       localStorage.removeItem(`resto_active_order_id_${orderData.meja}`);
@@ -211,16 +241,11 @@ export default function App() {
     navigateCustomer('welcome');
   };
 
-  // ========================================================
-  // RENDER: APAPUN YANG TERJADI, ADMIN DAN PELANGGAN TERPISAH
-  // ========================================================
-
-  // --- KONDISI A: PENGGUNA MEMBUKA URL /admin ---
   if (isAdminRoute) {
     return (
       <main className="min-h-screen bg-slate-100">
         {adminScreen === 'admin-login' && (
-          <AdminLogin onLoginSuccess={() => handleAdminNavigate('admin-dashboard')} />
+          <AdminLogin onLoginSuccess={handleLoginSuccess} />
         )}
         {adminScreen === 'admin-dashboard' && (
           <AdminDashboard onNavigate={handleAdminNavigate} />
@@ -240,11 +265,13 @@ export default function App() {
         {adminScreen === 'admin-table-qr' && (
           <AdminTableQR onNavigate={handleAdminNavigate} />
         )}
+        {adminScreen === 'admin-users' && (
+          <AdminUsers onNavigate={handleAdminNavigate} />
+        )}
       </main>
     );
   }
 
-  // --- KONDISI B: PENGGUNA MEMBUKA URL PELANGGAN / SCAN QR (/) ---
   return (
     <main className="min-h-screen bg-[#fcfcfd]">
       {customerScreen === 'welcome' && (

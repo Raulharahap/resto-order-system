@@ -12,7 +12,7 @@ import {
     AdminSecondaryButton,
 } from '../components/admin/AdminUi';
 import {
-    Printer, CreditCard, DollarSign, User, X, Receipt
+    Printer, CreditCard, DollarSign, User, X, Receipt, QrCode, CheckCircle2, Eye
 } from 'lucide-react';
 
 export default function AdminCashier({ onNavigate }) {
@@ -26,6 +26,7 @@ export default function AdminCashier({ onNavigate }) {
     const [cashReceived, setCashReceived] = useState('');
     const [isProcessing, setIsProcessing] = useState(false);
     const [receiptOrder, setReceiptOrder] = useState(null);
+    const [previewProofOrder, setPreviewProofOrder] = useState(null);
 
     const fetchCashierOrders = async (showSpinner = false) => {
         if (showSpinner) setIsRefreshing(true);
@@ -91,6 +92,24 @@ export default function AdminCashier({ onNavigate }) {
         }
     };
 
+    const handleVerifyQris = async (order) => {
+        const info = order.nama_pelanggan ? `${order.meja} (${order.nama_pelanggan})` : order.meja;
+        if (!window.confirm(`Konfirmasi pembayaran QRIS sebesar Rp ${(order.total_harga || 0).toLocaleString('id-ID')} untuk ${info} sudah masuk ke rekening/QRIS toko?`)) {
+            return;
+        }
+        setIsProcessing(true);
+        try {
+            const res = await apiService.verifyQrisOrder(order.id);
+            const updatedOrder = res.data || { ...order, status_bayar: 'Lunas', uang_diterima: order.total_harga, kembalian: 0 };
+            setReceiptOrder(updatedOrder);
+            await fetchCashierOrders(true);
+        } catch (err) {
+            alert(`Gagal verifikasi QRIS: ${err.message}`);
+        } finally {
+            setIsProcessing(false);
+        }
+    };
+
     const handleCancelOrder = async (orderId, meja, nama) => {
         const info = nama ? `${meja} (${nama})` : meja;
         if (!window.confirm(`Yakin ingin membatalkan pesanan untuk ${info}? Antrean akan dibatalkan.`)) {
@@ -115,9 +134,9 @@ export default function AdminCashier({ onNavigate }) {
 
         const isCancelled = order.status === 'Dibatalkan' || order.status_bayar === 'Dibatalkan' || order.status_bayar === 'Expired';
         const isLunas = order.status_bayar === 'Lunas';
-        const isTunaiPending = !isCancelled && !isLunas && (order.status_bayar === 'Menunggu Bayar' || (order.metode_bayar && order.metode_bayar.toLowerCase().includes('tunai')));
+        const isPendingPayment = !isCancelled && !isLunas;
 
-        if (filterTab === 'menunggu') return isTunaiPending;
+        if (filterTab === 'menunggu') return isPendingPayment;
         if (filterTab === 'lunas') return isLunas && !isCancelled;
         if (filterTab === 'dibatalkan') return isCancelled;
         return !isCancelled;
@@ -125,7 +144,7 @@ export default function AdminCashier({ onNavigate }) {
 
     const pendingCashCount = orders.filter(o => {
         const isCancelled = o.status === 'Dibatalkan' || o.status_bayar === 'Dibatalkan' || o.status_bayar === 'Expired';
-        return !isCancelled && (o.status_bayar === 'Menunggu Bayar' || (o.metode_bayar && o.metode_bayar.toLowerCase().includes('tunai') && o.status_bayar !== 'Lunas'));
+        return !isCancelled && o.status_bayar !== 'Lunas';
     }).length;
 
     const cancelledCount = orders.filter(o => o.status === 'Dibatalkan' || o.status_bayar === 'Dibatalkan' || o.status_bayar === 'Expired').length;
@@ -136,7 +155,7 @@ export default function AdminCashier({ onNavigate }) {
     const filterTabs = [
         {
             id: 'menunggu',
-            label: `Menunggu Bayar Kasir (${pendingCashCount})`,
+            label: `Butuh Bayar / Verifikasi (${pendingCashCount})`,
             activeClassName: 'bg-[#b81d24] text-white shadow-sm',
         },
         { id: 'lunas', label: 'Sudah Lunas' },
@@ -201,39 +220,45 @@ export default function AdminCashier({ onNavigate }) {
                 <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
                     {filteredOrders.map((order) => {
                         const isCancelled = order.status === 'Dibatalkan' || order.status_bayar === 'Dibatalkan' || order.status_bayar === 'Expired';
-                        const isPending = !isCancelled && (
-                            order.status_bayar === 'Menunggu Bayar' ||
-                            (order.metode_bayar && order.metode_bayar.toLowerCase().includes('tunai') && order.status_bayar !== 'Lunas')
-                        );
+                        const isQrisPending = !isCancelled && order.status_bayar === 'Menunggu Verifikasi';
+                        const isPending = !isCancelled && order.status_bayar !== 'Lunas';
 
                         return (
                             <div
                                 key={order.id}
                                 className={`bg-white rounded-2xl border shadow-sm overflow-hidden flex flex-col justify-between transition ${
-                                    isPending ? 'border-orange-300 ring-2 ring-orange-100' : 'border-slate-200'
+                                    isQrisPending
+                                        ? 'border-blue-300 ring-2 ring-blue-100'
+                                        : isPending
+                                            ? 'border-orange-300 ring-2 ring-orange-100'
+                                            : 'border-slate-200'
                                 }`}
                             >
                                 <div>
                                     {/* Header Card */}
                                     <div className={`p-4 border-b flex justify-between items-center ${
-                                        isPending
-                                            ? 'bg-orange-50/80 border-orange-100 text-orange-900'
-                                            : isCancelled
-                                                ? 'bg-red-50/60 border-red-100 text-red-900'
-                                                : 'bg-slate-50 border-slate-100 text-slate-700'
+                                        isQrisPending
+                                            ? 'bg-blue-50/80 border-blue-100 text-blue-900'
+                                            : isPending
+                                                ? 'bg-orange-50/80 border-orange-100 text-orange-900'
+                                                : isCancelled
+                                                    ? 'bg-red-50/60 border-red-100 text-red-900'
+                                                    : 'bg-slate-50 border-slate-100 text-slate-700'
                                     }`}>
                                         <div>
                                             <span className="font-black text-base">{order.nomor_antrean || `#B-${order.id}`}</span>
                                             <span className="text-[10px] text-slate-400 ml-2">Order #{order.id}</span>
                                         </div>
                                         <span className={`px-2.5 py-1 rounded-full text-[10px] font-extrabold uppercase ${
-                                            isPending
-                                                ? 'bg-orange-600 text-white animate-pulse'
-                                                : isCancelled
-                                                    ? 'bg-red-100 text-red-700'
-                                                    : 'bg-emerald-100 text-emerald-800'
+                                            isQrisPending
+                                                ? 'bg-blue-600 text-white animate-pulse'
+                                                : isPending
+                                                    ? 'bg-orange-600 text-white animate-pulse'
+                                                    : isCancelled
+                                                        ? 'bg-red-100 text-red-700'
+                                                        : 'bg-emerald-100 text-emerald-800'
                                         }`}>
-                                            {isPending ? 'Bayar di Kasir' : isCancelled ? (order.status_bayar || 'Batal') : 'Lunas'}
+                                            {isQrisPending ? 'Verifikasi QRIS' : isPending ? 'Bayar di Kasir' : isCancelled ? (order.status_bayar || 'Batal') : 'Lunas'}
                                         </span>
                                     </div>
 
@@ -287,6 +312,30 @@ export default function AdminCashier({ onNavigate }) {
                                             <span>- Rp {order.diskon.toLocaleString('id-ID')}</span>
                                         </div>
                                     )}
+
+                                    {/* Bukti Transfer QRIS jika diupload pelanggan */}
+                                    {order.bukti_bayar && (
+                                        <div className="mx-4 mb-3 p-2.5 bg-blue-50 rounded-xl border border-blue-200 flex items-center justify-between gap-2">
+                                            <div className="flex items-center gap-2 min-w-0">
+                                                <img
+                                                    src={order.bukti_bayar}
+                                                    alt="Bukti QRIS"
+                                                    className="w-10 h-10 rounded-lg object-cover border border-blue-200 flex-shrink-0"
+                                                />
+                                                <div className="min-w-0">
+                                                    <p className="text-[10px] font-extrabold text-blue-900">Bukti Bayar QRIS</p>
+                                                    <p className="text-[10px] text-blue-700 truncate">Diunggah oleh tamu</p>
+                                                </div>
+                                            </div>
+                                            <button
+                                                type="button"
+                                                onClick={() => setPreviewProofOrder(order)}
+                                                className="px-2.5 py-1 bg-white border border-blue-200 hover:bg-blue-100 text-blue-700 rounded-lg text-[10px] font-bold flex items-center gap-1 cursor-pointer flex-shrink-0"
+                                            >
+                                                <Eye size={12} /> Cek Foto
+                                            </button>
+                                        </div>
+                                    )}
                                 </div>
 
                                 {/* Total & Action Footer */}
@@ -298,7 +347,25 @@ export default function AdminCashier({ onNavigate }) {
                                         </span>
                                     </div>
 
-                                    {isPending ? (
+                                    {isQrisPending ? (
+                                        <div className="space-y-2">
+                                            <button
+                                                type="button"
+                                                disabled={isProcessing}
+                                                onClick={() => handleVerifyQris(order)}
+                                                className="w-full py-2.5 bg-blue-600 hover:bg-blue-700 text-white rounded-xl text-xs font-extrabold shadow-md shadow-blue-600/20 flex items-center justify-center gap-2 cursor-pointer transition active:scale-95 disabled:opacity-60"
+                                            >
+                                                <CheckCircle2 size={16} /> Konfirmasi QRIS Lunas & Kirim Dapur
+                                            </button>
+                                            <button
+                                                type="button"
+                                                onClick={() => handleCancelOrder(order.id, order.meja, order.nama_pelanggan)}
+                                                className="w-full py-1.5 text-[11px] text-slate-400 hover:text-red-600 hover:bg-red-50 rounded-xl font-bold transition flex items-center justify-center gap-1 cursor-pointer"
+                                            >
+                                                <X size={13} /> Batalkan Pesanan (Belum Transfer)
+                                            </button>
+                                        </div>
+                                    ) : isPending ? (
                                         <div className="space-y-2">
                                             <button
                                                 type="button"
@@ -531,6 +598,47 @@ export default function AdminCashier({ onNavigate }) {
                             </AdminPrimaryButton>
                         </div>
                     </>
+                )}
+            </AdminModal>
+
+            {/* Modal Lightbox Cek Foto Bukti Bayar QRIS */}
+            <AdminModal
+                isOpen={Boolean(previewProofOrder)}
+                onClose={() => setPreviewProofOrder(null)}
+                title={previewProofOrder ? `Bukti Transfer QRIS • ${previewProofOrder.nomor_antrean}` : ''}
+                subtitle={previewProofOrder ? `${previewProofOrder.meja} • Tagihan Rp ${(previewProofOrder.total_harga || 0).toLocaleString('id-ID')}` : ''}
+                headerTone="dark"
+                maxWidth="max-w-md"
+            >
+                {previewProofOrder && (
+                    <div className="p-5 space-y-4">
+                        <div className="bg-slate-100 rounded-2xl p-3 flex justify-center border border-slate-200">
+                            <img
+                                src={previewProofOrder.bukti_bayar}
+                                alt="Screenshot Bukti Bayar"
+                                className="max-h-[55vh] rounded-xl object-contain"
+                            />
+                        </div>
+                        <div className="flex gap-3">
+                            <AdminSecondaryButton onClick={() => setPreviewProofOrder(null)} className="flex-1 py-2.5">
+                                Tutup
+                            </AdminSecondaryButton>
+                            {previewProofOrder.status_bayar === 'Menunggu Verifikasi' && (
+                                <button
+                                    type="button"
+                                    disabled={isProcessing}
+                                    onClick={() => {
+                                        const target = previewProofOrder;
+                                        setPreviewProofOrder(null);
+                                        handleVerifyQris(target);
+                                    }}
+                                    className="flex-1 py-2.5 bg-blue-600 hover:bg-blue-700 text-white rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer"
+                                >
+                                    <QrCode size={15} /> Konfirmasi QRIS Lunas
+                                </button>
+                            )}
+                        </div>
+                    </div>
                 )}
             </AdminModal>
         </AdminLayout>

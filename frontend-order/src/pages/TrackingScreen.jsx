@@ -1,9 +1,9 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef, useCallback } from 'react';
 import { apiService } from '../services/api';
 import {
     Store, RefreshCw, Bell, Utensils, CheckCircle2, ChefHat,
     ConciergeBell, Receipt, PlusCircle, Armchair, Check, ImageOff,
-    Clock, Printer, X, Download, Share2
+    Clock, Printer, X, QrCode, UploadCloud, Star, Loader2
 } from 'lucide-react';
 
 export default function TrackingScreen({ onTambahPesanan, onResetOrder, orderData, latestOrder }) {
@@ -19,10 +19,23 @@ export default function TrackingScreen({ onTambahPesanan, onResetOrder, orderDat
     const [isCallingWaiter, setIsCallingWaiter] = useState(false);
     const [waiterSuccessMsg, setWaiterSuccessMsg] = useState('');
 
+    // State Upload Bukti Bayar QRIS
+    const proofInputRef = useRef(null);
+    const [isUploadingProof, setIsUploadingProof] = useState(false);
+    const [proofFeedback, setProofFeedback] = useState('');
+
+    // State Rating Bintang & Ulasan Pelanggan
+    const [existingReview, setExistingReview] = useState(null);
+    const [ratingValue, setRatingValue] = useState(5);
+    const [hoverRating, setHoverRating] = useState(0);
+    const [reviewComment, setReviewComment] = useState('');
+    const [isSubmittingReview, setIsSubmittingReview] = useState(false);
+    const [reviewError, setReviewError] = useState('');
+
     const backendOrderId = latestOrder?.backendOrderId || latestOrder?.id;
 
     // --- FETCH LIVE ORDER STATUS DARI GOLANG (GET /orders/:id) ---
-    const fetchLiveOrder = async () => {
+    const fetchLiveOrder = useCallback(async () => {
         if (!backendOrderId) return;
         setIsRefreshing(true);
         try {
@@ -37,14 +50,25 @@ export default function TrackingScreen({ onTambahPesanan, onResetOrder, orderDat
         } finally {
             setIsRefreshing(false);
         }
-    };
-
-    // Auto-refresh setiap 5 detik agar realtime mengikuti update dari KDS dapur
-    useEffect(() => {
-        fetchLiveOrder();
-        const interval = setInterval(fetchLiveOrder, 5000);
-        return () => clearInterval(interval);
     }, [backendOrderId]);
+
+    // Auto-refresh setiap 5 detik agar realtime mengikuti update dari Kasir & KDS dapur
+    useEffect(() => {
+        let active = true;
+        if (backendOrderId) {
+            apiService.getOrderById(backendOrderId)
+                .then((res) => {
+                    if (active && res.data) setLiveOrder(res.data);
+                })
+                .catch((err) => console.error("Gagal muat awal status pesanan:", err))
+                .finally(() => { if (active) setIsRefreshing(false); });
+        }
+        const interval = setInterval(fetchLiveOrder, 5000);
+        return () => {
+            active = false;
+            clearInterval(interval);
+        };
+    }, [backendOrderId, fetchLiveOrder]);
 
     // Data gabungan (Live dari backend Golang jika ada, fallback ke prop latestOrder)
     const currentOrder = liveOrder || latestOrder || {};
@@ -52,14 +76,30 @@ export default function TrackingScreen({ onTambahPesanan, onResetOrder, orderDat
     const namaPelanggan = currentOrder.nama_pelanggan || latestOrder?.namaPelanggan || orderData?.nama || '';
     const orderId = currentOrder.nomor_antrean || latestOrder?.orderId || '#B-42';
     const orderCode = latestOrder?.orderCode || `GC-${currentOrder.id || '1842'}`;
-    const statusPesanan = currentOrder.status || 'Menunggu'; // Menunggu, Dimasak, Siap, Selesai
+    const statusPesanan = currentOrder.status || 'Menunggu'; // Menunggu, Dimasak, Siap, Selesai, Dibatalkan
     const isCash = currentOrder.metode_bayar
         ? currentOrder.metode_bayar.toLowerCase().includes('tunai') || currentOrder.metode_bayar.toLowerCase().includes('cash')
         : (latestOrder?.paymentMethod === 'cash');
+    const statusBayar = currentOrder.status_bayar || latestOrder?.statusBayar || (isCash ? 'Menunggu Bayar' : 'Menunggu Verifikasi');
+    const isQrisPending = !isCash && statusBayar === 'Menunggu Verifikasi' && statusPesanan !== 'Dibatalkan';
+    const isCashPending = isCash && statusBayar !== 'Lunas' && statusPesanan !== 'Dibatalkan';
+    const isPaymentPending = statusBayar !== 'Lunas' && statusPesanan !== 'Dibatalkan';
     const catatanMeja = currentOrder.catatan_meja || latestOrder?.catatanMeja;
 
+    // Muat ulasan tersimpan jika pesanan sudah Selesai
+    useEffect(() => {
+        if (!backendOrderId || statusPesanan !== 'Selesai') return;
+        let active = true;
+        apiService.getOrderReview(backendOrderId)
+            .then((res) => {
+                if (active && res.data) setExistingReview(res.data);
+            })
+            .catch((err) => console.error('Gagal memeriksa ulasan pesanan:', err));
+        return () => { active = false; };
+    }, [backendOrderId, statusPesanan]);
+
     // Normalisasi daftar item
-    let displayItems = [];
+    let displayItems;
     if (liveOrder && liveOrder.items && liveOrder.items.length > 0) {
         displayItems = liveOrder.items.map((item, idx) => ({
             id: item.id || idx,
@@ -129,6 +169,48 @@ export default function TrackingScreen({ onTambahPesanan, onResetOrder, orderDat
 
     const handleStrukDigital = () => {
         setIsReceiptOpen(true);
+    };
+
+    const handleUploadQrisProof = async (e) => {
+        const file = e.target.files?.[0];
+        if (!file || !backendOrderId) return;
+        if (!file.type.startsWith('image/')) {
+            setProofFeedback('Pilih file gambar/screenshot (JPG, PNG, WebP).');
+            return;
+        }
+        setIsUploadingProof(true);
+        setProofFeedback('');
+        try {
+            const uploadRes = await apiService.uploadImage(file);
+            const url = uploadRes.url || uploadRes.data?.url;
+            if (!url) throw new Error('URL bukti transfer tidak ditemukan');
+            const submitRes = await apiService.submitPaymentProof(backendOrderId, url);
+            if (submitRes.data) setLiveOrder(submitRes.data);
+            setProofFeedback('Bukti transfer terkirim! Kasir sedang memverifikasi.');
+        } catch (err) {
+            setProofFeedback(`Gagal upload bukti: ${err.message}`);
+        } finally {
+            setIsUploadingProof(false);
+            if (e.target) e.target.value = '';
+        }
+    };
+
+    const handleSubmitReview = async (e) => {
+        e.preventDefault();
+        if (!backendOrderId) return;
+        setIsSubmittingReview(true);
+        setReviewError('');
+        try {
+            const res = await apiService.submitOrderReview(backendOrderId, {
+                rating: ratingValue,
+                komentar: reviewComment.trim(),
+            });
+            setExistingReview(res.data);
+        } catch (err) {
+            setReviewError(err.message || 'Gagal mengirim ulasan');
+        } finally {
+            setIsSubmittingReview(false);
+        }
     };
 
     // Helper penentu badge status utama
@@ -279,6 +361,101 @@ export default function TrackingScreen({ onTambahPesanan, onResetOrder, orderDat
                         </div>
                     </div>
 
+                    {/* --- KARTU PEMBAYARAN QRIS TOKO (ANTI-BYPASS SEBELUM DIVERIFIKASI KASIR) --- */}
+                    {isQrisPending && (
+                        <div className="bg-white rounded-3xl p-5 shadow-sm border-2 border-amber-300 space-y-4">
+                            <div className="flex items-start justify-between gap-2">
+                                <div className="flex items-center gap-2.5">
+                                    <div className="w-9 h-9 rounded-xl bg-amber-100 text-amber-700 flex items-center justify-center flex-shrink-0">
+                                        <QrCode size={18} />
+                                    </div>
+                                    <div>
+                                        <h3 className="text-sm font-extrabold text-slate-800">Scan QRIS Resto untuk Bayar</h3>
+                                        <p className="text-[11px] text-slate-500">Pesanan masuk ke dapur setelah kasir memverifikasi</p>
+                                    </div>
+                                </div>
+                                <span className="bg-amber-100 text-amber-800 text-[10px] font-extrabold px-2.5 py-1 rounded-full animate-pulse whitespace-nowrap">
+                                    Menunggu Verifikasi
+                                </span>
+                            </div>
+
+                            <div className="bg-slate-50 rounded-2xl p-4 border border-slate-200 flex flex-col items-center text-center">
+                                <div className="bg-white p-3 rounded-2xl border-2 border-slate-900 shadow-sm">
+                                    <img
+                                        src={`https://api.qrserver.com/v1/create-qr-code/?size=200x200&margin=6&data=${encodeURIComponent(`QRIS-RESTO-TEUKU-UMAR|ORDER:${orderId}|TOTAL:${totalHarga}`)}`}
+                                        alt="QRIS Pembayaran Resto"
+                                        className="w-40 h-40 object-contain"
+                                    />
+                                </div>
+                                <p className="text-[10px] font-bold text-slate-400 uppercase mt-3">TOTAL NOMINAL TRANSFER</p>
+                                <p className="text-xl font-black text-[#b81d24]">
+                                    Rp {totalHarga.toLocaleString('id-ID')}
+                                </p>
+                                <p className="text-[10px] text-slate-500 mt-1">
+                                    A.N. Resto Self-Order • Antrean <strong className="text-slate-700">{orderId}</strong>
+                                </p>
+                            </div>
+
+                            {/* Upload Bukti Transfer Opsional */}
+                            <div className="space-y-2">
+                                <input
+                                    ref={proofInputRef}
+                                    type="file"
+                                    accept="image/*"
+                                    onChange={handleUploadQrisProof}
+                                    className="hidden"
+                                />
+
+                                {currentOrder.bukti_bayar ? (
+                                    <div className="bg-emerald-50 border border-emerald-200 rounded-2xl p-3 flex items-center justify-between gap-3">
+                                        <div className="flex items-center gap-2.5 min-w-0">
+                                            <img
+                                                src={currentOrder.bukti_bayar}
+                                                alt="Bukti Transfer QRIS"
+                                                className="w-11 h-11 rounded-xl object-cover border border-emerald-200 flex-shrink-0"
+                                            />
+                                            <div className="min-w-0">
+                                                <p className="text-xs font-extrabold text-emerald-800">Bukti Bayar Terkirim ✓</p>
+                                                <p className="text-[10px] text-emerald-700">Menunggu kasir klik konfirmasi lunas</p>
+                                            </div>
+                                        </div>
+                                        <button
+                                            type="button"
+                                            onClick={() => proofInputRef.current?.click()}
+                                            disabled={isUploadingProof}
+                                            className="px-2.5 py-1.5 bg-white border border-emerald-200 rounded-xl text-[11px] font-bold text-emerald-700 hover:bg-emerald-100 cursor-pointer flex-shrink-0"
+                                        >
+                                            Ganti
+                                        </button>
+                                    </div>
+                                ) : (
+                                    <button
+                                        type="button"
+                                        onClick={() => proofInputRef.current?.click()}
+                                        disabled={isUploadingProof}
+                                        className="w-full py-2.5 px-4 bg-[#b81d24] hover:bg-red-800 text-white rounded-2xl text-xs font-extrabold shadow-md shadow-red-600/20 flex items-center justify-center gap-2 transition cursor-pointer disabled:opacity-60"
+                                    >
+                                        {isUploadingProof ? (
+                                            <>
+                                                <Loader2 size={15} className="animate-spin" />
+                                                <span>Mengunggah Bukti Transfer...</span>
+                                            </>
+                                        ) : (
+                                            <>
+                                                <UploadCloud size={15} />
+                                                <span>Upload Screenshot Bukti Bayar QRIS</span>
+                                            </>
+                                        )}
+                                    </button>
+                                )}
+
+                                {proofFeedback && (
+                                    <p className="text-[11px] font-bold text-center text-slate-600">{proofFeedback}</p>
+                                )}
+                            </div>
+                        </div>
+                    )}
+
                     {/* --- PROGRES PESANAN (TIMELINE REALTIME) --- */}
                     <div className="bg-white rounded-3xl p-5 shadow-sm border border-slate-100">
                         <div className="flex justify-between items-center mb-5">
@@ -306,20 +483,28 @@ export default function TrackingScreen({ onTambahPesanan, onResetOrder, orderDat
 
                             {/* Step 2: Pembayaran */}
                             <div className="relative pl-6">
-                                <div className={`absolute -left-[11px] top-0.5 ${isCash && statusPesanan === 'Menunggu' ? 'bg-orange-500' : 'bg-emerald-500'} text-white w-5 h-5 rounded-full flex items-center justify-center border-4 border-white`}>
-                                    <Check size={12} strokeWidth={4} />
+                                <div className={`absolute -left-[11px] top-0.5 ${isPaymentPending ? 'bg-amber-500' : 'bg-emerald-500'} text-white w-5 h-5 rounded-full flex items-center justify-center border-4 border-white`}>
+                                    {isPaymentPending ? <Clock size={10} strokeWidth={3} /> : <Check size={12} strokeWidth={4} />}
                                 </div>
                                 <div className="flex justify-between items-start">
                                     <div>
                                         <h4 className="text-xs font-bold text-slate-800">
-                                            {isCash && statusPesanan === 'Menunggu' ? 'Menunggu Bayar di Kasir' : 'Pembayaran Terverifikasi'}
+                                            {isQrisPending
+                                                ? 'Menunggu Verifikasi QRIS'
+                                                : isCashPending
+                                                    ? 'Menunggu Bayar di Kasir'
+                                                    : 'Pembayaran Terverifikasi'}
                                         </h4>
                                         <p className="text-[10px] text-slate-500 mt-0.5">
-                                             {isCash ? 'Tunjukkan nomor antrean ini ke kasir depan' : 'Metode QRIS Instant'}
+                                            {isQrisPending
+                                                ? 'Scan QRIS di atas & tunggu konfirmasi kasir'
+                                                : isCashPending
+                                                    ? 'Tunjukkan nomor antrean ini ke kasir depan'
+                                                    : (isCash ? 'Pembayaran Tunai Lunas' : 'Pembayaran QRIS Terverifikasi')}
                                         </p>
                                     </div>
-                                    <span className="text-[10px] text-slate-400 font-medium">
-                                        {isCash && statusPesanan === 'Menunggu' ? 'Bayar Kasir' : 'Lunas'}
+                                    <span className={`text-[10px] font-bold ${isPaymentPending ? 'text-amber-600' : 'text-emerald-600'}`}>
+                                        {isQrisPending ? 'Verifikasi' : isCashPending ? 'Bayar Kasir' : 'Lunas'}
                                     </span>
                                 </div>
                             </div>
@@ -467,6 +652,97 @@ export default function TrackingScreen({ onTambahPesanan, onResetOrder, orderDat
                         )}
 
                     </div>
+
+                    {/* --- RATING BINTANG & ULASAN (MUNCUL SAAT PESANAN SELESAI) --- */}
+                    {statusPesanan === 'Selesai' && (
+                        <div className="bg-white rounded-3xl p-5 shadow-sm border border-amber-200 space-y-3">
+                            {existingReview ? (
+                                <div className="text-center space-y-2 py-1">
+                                    <div className="flex justify-center gap-1">
+                                        {[1, 2, 3, 4, 5].map((star) => (
+                                            <Star
+                                                key={star}
+                                                size={22}
+                                                className={star <= existingReview.rating ? 'text-amber-400 fill-amber-400' : 'text-slate-200'}
+                                            />
+                                        ))}
+                                    </div>
+                                    <h4 className="text-sm font-extrabold text-slate-800">
+                                        Terima Kasih atas Ulasan Anda!
+                                    </h4>
+                                    {existingReview.komentar && (
+                                        <p className="text-xs text-slate-600 italic bg-slate-50 rounded-xl p-2.5 border border-slate-100">
+                                            "{existingReview.komentar}"
+                                        </p>
+                                    )}
+                                </div>
+                            ) : (
+                                <form onSubmit={handleSubmitReview} className="space-y-3">
+                                    <div className="text-center">
+                                        <span className="text-[10px] font-extrabold uppercase tracking-wider text-amber-600 bg-amber-50 px-2.5 py-0.5 rounded-full">
+                                            Nilai Pengalaman Anda
+                                        </span>
+                                        <h4 className="text-sm font-extrabold text-slate-800 mt-1.5">
+                                            Bagaimana rasa makanan & pelayanan kami?
+                                        </h4>
+                                    </div>
+
+                                    <div className="flex justify-center gap-2 py-1">
+                                        {[1, 2, 3, 4, 5].map((star) => {
+                                            const active = star <= (hoverRating || ratingValue);
+                                            return (
+                                                <button
+                                                    key={star}
+                                                    type="button"
+                                                    onClick={() => setRatingValue(star)}
+                                                    onMouseEnter={() => setHoverRating(star)}
+                                                    onMouseLeave={() => setHoverRating(0)}
+                                                    className="p-1 transition-transform active:scale-90 cursor-pointer"
+                                                >
+                                                    <Star
+                                                        size={30}
+                                                        className={active ? 'text-amber-400 fill-amber-400 drop-shadow-xs' : 'text-slate-300'}
+                                                    />
+                                                </button>
+                                            );
+                                        })}
+                                    </div>
+
+                                    <div className="flex flex-wrap justify-center gap-1.5">
+                                        {['Makanan Enak!', 'Pedasnya Mantap', 'Pelayanan Cepat', 'Porsi Pas'].map((tag) => (
+                                            <button
+                                                key={tag}
+                                                type="button"
+                                                onClick={() => setReviewComment((prev) => prev ? `${prev}, ${tag}` : tag)}
+                                                className="px-2.5 py-1 rounded-full bg-slate-100 hover:bg-amber-50 text-slate-600 hover:text-amber-800 text-[10px] font-bold transition cursor-pointer"
+                                            >
+                                                + {tag}
+                                            </button>
+                                        ))}
+                                    </div>
+
+                                    <textarea
+                                        value={reviewComment}
+                                        onChange={(e) => setReviewComment(e.target.value)}
+                                        placeholder="Tulis komentar singkat (opsional)..."
+                                        className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs text-slate-700 outline-none focus:bg-white focus:border-amber-400 resize-none h-16"
+                                    />
+
+                                    {reviewError && (
+                                        <p className="text-xs font-bold text-red-600 text-center">{reviewError}</p>
+                                    )}
+
+                                    <button
+                                        type="submit"
+                                        disabled={isSubmittingReview}
+                                        className="w-full py-3 bg-amber-500 hover:bg-amber-600 text-white rounded-2xl text-xs font-extrabold shadow-md shadow-amber-500/20 transition cursor-pointer disabled:opacity-60"
+                                    >
+                                        {isSubmittingReview ? 'Mengirim Ulasan...' : `Kirim Rating (${ratingValue} ★)`}
+                                    </button>
+                                </form>
+                            )}
+                        </div>
+                    )}
 
                     {/* --- INFO & ACTION BUTTONS --- */}
                     <div className="bg-blue-50/70 rounded-2xl p-4 flex gap-3 items-start border border-blue-100">
